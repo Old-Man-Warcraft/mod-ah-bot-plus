@@ -29,12 +29,41 @@
 #include "ItemTemplate.h"
 #include "SharedDefines.h"
 #include "SpellMgr.h"
+#include <algorithm>
 #include <cmath>
 
 #include <set>
 #include <unordered_map>
 
 using namespace std;
+
+namespace
+{
+struct MarketPriceAccumulator
+{
+    uint32 SampleCount = 0;
+    uint64 LowestBuyoutPerItem = 0;
+    uint64 HighestBuyoutPerItem = 0;
+    uint64 TotalBuyout = 0;
+    uint64 TotalItemCount = 0;
+
+    void AddSample(uint32 auctionBuyout, uint32 itemCount)
+    {
+        if (auctionBuyout == 0 || itemCount == 0)
+            return;
+
+        uint64 unitBuyout = std::max<uint64>(1, auctionBuyout / itemCount);
+        if (LowestBuyoutPerItem == 0 || unitBuyout < LowestBuyoutPerItem)
+            LowestBuyoutPerItem = unitBuyout;
+        if (unitBuyout > HighestBuyoutPerItem)
+            HighestBuyoutPerItem = unitBuyout;
+
+        SampleCount++;
+        TotalBuyout += auctionBuyout;
+        TotalItemCount += itemCount;
+    }
+};
+}
 
 AuctionHouseBot::AuctionHouseBot() :
     debug_Out(false),
@@ -65,6 +94,12 @@ AuctionHouseBot::AuctionHouseBot() :
     BuyingBotAcceptablePriceModifier(1),
     BuyingBotAlwaysBidMaxCalculatedPrice(false),
     BuyingBotWillBidAgainstPlayers(false),
+    DynamicPricingEnabled(true),
+    DynamicPricingUseOnlyPlayerAuctions(true),
+    DynamicPricingMinSamples(3),
+    DynamicPricingMarketPriceWeight(0.65f),
+    DynamicPricingHistoryDecayFactor(0.80f),
+    DynamicPricingUseHistoricalPriceWhenMarketEmpty(true),
     AHCharactersGUIDsForQuery(""),
     ItemsPerCycle(75),
     DisabledItemTextFilter(true),
@@ -72,10 +107,10 @@ AuctionHouseBot::AuctionHouseBot() :
     ListedItemLevelRestrictedEnabled(false),
     ListedItemLevelRestrictedUseCraftedItemForCalculation(true),
     ListedItemLevelMin(0),
-    ListedItemLevelMax(999),    
+    ListedItemLevelMax(999),
     ListedItemUseOrEquipRestrictedEnabled(false),
     ListedItemUseOrEquipRestrictMinLevel(0),
-    ListedItemUseOrEquipRestrictMaxLevel(999),    
+    ListedItemUseOrEquipRestrictMaxLevel(999),
     RandomStackRatioConsumable(1),
     RandomStackRatioContainer(1),
     RandomStackRatioWeapon(1),
@@ -244,7 +279,9 @@ uint32 AuctionHouseBot::GetStackSizeForItem(ItemTemplate const* itemProto) const
         return 1;
 }
 
-void AuctionHouseBot::CalculateItemValue(ItemTemplate const* itemProto, uint64& outBidPrice, uint64& outBuyoutPrice)
+void AuctionHouseBot::CalculateItemValue(ItemTemplate const* itemProto,
+    uint64& outBidPrice, uint64& outBuyoutPrice,
+    MarketPricingContext pricingContext)
 {
     if (CompleteItemValueOverrideEnabled == true)
     {
@@ -391,6 +428,30 @@ void AuctionHouseBot::CalculateItemValue(ItemTemplate const* itemProto, uint64& 
     if (itemLevelPriceMultplier > 0.0f && itemProto->ItemLevel > 0 && advancedPricingMultiplier == 1.0f)
         outBuyoutPrice *= itemProto->ItemLevel * itemLevelPriceMultplier;
 
+    if (DynamicPricingEnabled)
+    {
+        uint64 observedMarketPrice = 0;
+        if (GetObservedMarketPrice(itemProto, pricingContext,
+            observedMarketPrice))
+        {
+            double marketWeight = GetDynamicPricingMarketWeight(
+                ItemClass(itemProto->Class), pricingContext);
+            outBuyoutPrice = std::max<uint64>(
+                1,
+                static_cast<uint64>(std::llround(
+                    (static_cast<double>(outBuyoutPrice) *
+                        (1.0 - marketWeight)) +
+                    (static_cast<double>(observedMarketPrice) * marketWeight))));
+        }
+
+        else if (pricingContext == MarketPricingContext::Seller)
+        {
+            uint32 vendorPrice = GetVendorPriceForItem(itemProto->ItemId);
+            if (vendorPrice > 0 && outBuyoutPrice > vendorPrice)
+                outBuyoutPrice = vendorPrice;
+        }
+    }
+
     // Avoid price overflows
     if (outBuyoutPrice > MaxBuyoutPriceInCopper)
         outBuyoutPrice = MaxBuyoutPriceInCopper;
@@ -417,7 +478,7 @@ float AuctionHouseBot::GetAdvancedPricingMultiplier(ItemTemplate const* itemProt
     /* "ADVANCED" SUBCLASS PRICE MULTIPLIER FORMULA NOTES
 
       1. multiplierHelper = log(1 + b * ItemLevel)
-      2. 
+      2.
             clothMultiplierHelper ^ p
         ---------------------------------   +   c * (clothMultiplierHelper ^ r)  -  d
           1 + a * clothMultiplierHelper
@@ -429,7 +490,7 @@ float AuctionHouseBot::GetAdvancedPricingMultiplier(ItemTemplate const* itemProt
         c  // Scaling coefficient for second term
         r  // Exponent for second term (adds nonlinear boost)
         d  // Constant shift (adjusts baseline multiplier). This becomes apparent if you graph the equation - it shifts the entire curve down.
-     
+
       Notes:
       - This formula produces a multiplier that grows logarithmically with ItemLevel (uses natural log, not base10)
       - The first term (before '+') heavily influences low item levels, the second term adds some fine-tuning for higher levels.
@@ -444,7 +505,7 @@ float AuctionHouseBot::GetAdvancedPricingMultiplier(ItemTemplate const* itemProt
         {
             case ITEM_SUBCLASS_POTION:
             {
-                if (!AdvancedPricingConsumablePotionEnabled) 
+                if (!AdvancedPricingConsumablePotionEnabled)
                     break;
                 double potionMultiplierHelper = std::log(1.0 + (0.08 * itemProto->ItemLevel));
                 advancedPricingMultiplier = ((std::pow(potionMultiplierHelper,3.0)) / (1 + (4.0 * potionMultiplierHelper))) + (std::pow(potionMultiplierHelper,2.5));
@@ -452,7 +513,7 @@ float AuctionHouseBot::GetAdvancedPricingMultiplier(ItemTemplate const* itemProt
             }
             case ITEM_SUBCLASS_ELIXIR:
             {
-                if (!AdvancedPricingConsumableElixirEnabled) 
+                if (!AdvancedPricingConsumableElixirEnabled)
                     break;
                 double elixirMultiplierHelper = std::log(1.0 + (1.6 * itemProto->ItemLevel));
                 advancedPricingMultiplier = ((std::pow(elixirMultiplierHelper,3.1)) / (1 + (5.0 * elixirMultiplierHelper))) + (0.05 * std::pow(elixirMultiplierHelper,3.2)) - 1.0;
@@ -476,13 +537,13 @@ float AuctionHouseBot::GetAdvancedPricingMultiplier(ItemTemplate const* itemProt
         double gemMultiplierHelper = std::log(1.0 + (0.05 * itemProto->ItemLevel));
         advancedPricingMultiplier = ((std::pow(gemMultiplierHelper,1.0)) / (1 + (10.0 * gemMultiplierHelper))) + (std::pow(gemMultiplierHelper,3.0));
     }
-    else if (itemProto->Class == ITEM_CLASS_TRADE_GOODS) 
+    else if (itemProto->Class == ITEM_CLASS_TRADE_GOODS)
     {
         switch (itemProto->SubClass)
         {
             case ITEM_SUBCLASS_CLOTH:
             {
-                if (!AdvancedPricingTradeGoodClothEnabled) 
+                if (!AdvancedPricingTradeGoodClothEnabled)
                     break;
                 double clothMultiplierHelper = std::log(1.0 + (itemProto->ItemLevel));
                 advancedPricingMultiplier = ((std::pow(clothMultiplierHelper,2.0)) / (1 + (0.8 * clothMultiplierHelper))) + (0.001 * std::pow(clothMultiplierHelper,3.5)) - 0.3;
@@ -490,15 +551,15 @@ float AuctionHouseBot::GetAdvancedPricingMultiplier(ItemTemplate const* itemProt
             }
             case ITEM_SUBCLASS_HERB:
             {
-                if (!AdvancedPricingTradeGoodHerbEnabled) 
+                if (!AdvancedPricingTradeGoodHerbEnabled)
                     break;
                 double herbMultiplierHelper = std::log(1.0 + (5.0 * itemProto->ItemLevel));
-                advancedPricingMultiplier = (std::pow(herbMultiplierHelper,3.0) / (1 + (1.8 * herbMultiplierHelper))) - 4.2; 
+                advancedPricingMultiplier = (std::pow(herbMultiplierHelper,3.0) / (1 + (1.8 * herbMultiplierHelper))) - 4.2;
                 break;
             }
             case ITEM_SUBCLASS_METAL_STONE:
             {
-                if (!AdvancedPricingTradeGoodMetalStoneEnabled) 
+                if (!AdvancedPricingTradeGoodMetalStoneEnabled)
                     break;
                 double metalMultiplierHelper = std::log(1.0 + (75.0 * itemProto->ItemLevel));
                 advancedPricingMultiplier =  ((std::pow(metalMultiplierHelper,3.0)) / (1 + (7.0 * metalMultiplierHelper))) + (0.001 * std::pow(metalMultiplierHelper,3.5)) - 5.2;
@@ -506,7 +567,7 @@ float AuctionHouseBot::GetAdvancedPricingMultiplier(ItemTemplate const* itemProt
             }
             case ITEM_SUBCLASS_LEATHER:
             {
-                if (!AdvancedPricingTradeGoodLeatherEnabled) 
+                if (!AdvancedPricingTradeGoodLeatherEnabled)
                     break;
                 double leatherMultiplierHelper = std::log(1.0 + (0.25 * itemProto->ItemLevel));
                 advancedPricingMultiplier = ((std::pow(leatherMultiplierHelper,0.15)) / (1 + (2.0 * leatherMultiplierHelper))) + (0.4 * std::pow(leatherMultiplierHelper,3.0)) - 0.2;
@@ -514,15 +575,15 @@ float AuctionHouseBot::GetAdvancedPricingMultiplier(ItemTemplate const* itemProt
             }
             case ITEM_SUBCLASS_ENCHANTING:
             {
-                if (!AdvancedPricingTradeGoodEnchantingEnabled) 
+                if (!AdvancedPricingTradeGoodEnchantingEnabled)
                     break;
                 double enchantingMultiplierHelper = std::log(1.0 + (0.25 * itemProto->ItemLevel));
-                advancedPricingMultiplier = ((std::pow(enchantingMultiplierHelper,0.15)) / (1 + (2.0 * enchantingMultiplierHelper))) + (0.4 * std::pow(enchantingMultiplierHelper,3.0)) - 0.2; 
+                advancedPricingMultiplier = ((std::pow(enchantingMultiplierHelper,0.15)) / (1 + (2.0 * enchantingMultiplierHelper))) + (0.4 * std::pow(enchantingMultiplierHelper,3.0)) - 0.2;
                 break;
             }
             case ITEM_SUBCLASS_ELEMENTAL:
             {
-                if (!AdvancedPricingTradeGoodElementalEnabled) 
+                if (!AdvancedPricingTradeGoodElementalEnabled)
                     break;
                 advancedPricingMultiplier = 85 - (itemProto->ItemLevel / 0.97);
                 break;
@@ -532,7 +593,7 @@ float AuctionHouseBot::GetAdvancedPricingMultiplier(ItemTemplate const* itemProt
                 if (!AdvancedPricingTradeGoodMeatEnabled)
                     break;
                 double meatMultiplierHelper = std::log(1.0 + (0.5 * itemProto->ItemLevel));
-                advancedPricingMultiplier = ((std::pow(meatMultiplierHelper,3.2)) / (1 + (2.0 * meatMultiplierHelper))) + (0.05 * std::pow(meatMultiplierHelper,3.2)) - 0.1; 
+                advancedPricingMultiplier = ((std::pow(meatMultiplierHelper,3.2)) / (1 + (2.0 * meatMultiplierHelper))) + (0.05 * std::pow(meatMultiplierHelper,3.2)) - 0.1;
                 break;
             }
             default:
@@ -546,15 +607,15 @@ float AuctionHouseBot::GetAdvancedPricingMultiplier(ItemTemplate const* itemProt
             // Tuned for pricing lockboxes
             case ITEM_SUBCLASS_JUNK:
             {
-                if (!AdvancedPricingMiscJunkEnabled) 
+                if (!AdvancedPricingMiscJunkEnabled)
                     break;
                 double miscMultiplierHelper = std::log(1.0 + (0.12 * itemProto->ItemLevel));
-                advancedPricingMultiplier = (std::pow(miscMultiplierHelper,3.2) / (1 + miscMultiplierHelper)); 
+                advancedPricingMultiplier = (std::pow(miscMultiplierHelper,3.2) / (1 + miscMultiplierHelper));
                 break;
             }
             case ITEM_SUBCLASS_JUNK_MOUNT:
             {
-                if (!AdvancedPricingMiscMountEnabled) 
+                if (!AdvancedPricingMiscMountEnabled)
                     break;
                 switch (itemProto->Quality)
                 {
@@ -885,13 +946,13 @@ void AuctionHouseBot::PopulateItemCandidatesAndProportions()
         }
 
         // Disable anything with the string literal of a testing or deprecated item
-        if (DisabledItemTextFilter == true && 
+        if (DisabledItemTextFilter == true &&
             (itr->second.Name1.find("Test ") != std::string::npos ||
             itr->second.Name1.find("TEST") != std::string::npos ||
             itr->second.Name1.find("Deprecated") != std::string::npos ||
             itr->second.Name1.find("Depricated") != std::string::npos ||
             itr->second.Name1.find(" Epic ") != std::string::npos ||
-            itr->second.Name1.find("]") != std::string::npos ||            
+            itr->second.Name1.find("]") != std::string::npos ||
             itr->second.Name1.find("D'Sak") != std::string::npos ||
             itr->second.Name1.find("(") != std::string::npos ||
             itr->second.Name1.find("OLD") != std::string::npos ||
@@ -1277,8 +1338,8 @@ void AuctionHouseBot::PopulateItemDropChancesForCategoryAndQuality(ItemClass cat
     // Search creature loot templates, referenced loot_loot_template, group_loot tables, and object_loot tables for items' drop rates
     std::string directDropString = R"SQL(
         with chances AS (
-			SELECT it.entry     AS itemID, 
-                clt.Chance      AS direct_chance, 
+			SELECT it.entry     AS itemID,
+                clt.Chance      AS direct_chance,
                 0               AS reference_chance
             FROM creature_template ct
             JOIN creature_loot_template clt ON clt.Entry = ct.lootid
@@ -1288,13 +1349,13 @@ void AuctionHouseBot::PopulateItemDropChancesForCategoryAndQuality(ItemClass cat
         SELECT itemID,
                 MIN(direct_chance)  AS direct_chance,
                 0                   AS reference_chance
-                FROM chances 
+                FROM chances
                 GROUP BY itemID
     )SQL";
 
     std::string referenceDropString = R"SQL(
         WITH chances AS (
-            SELECT 
+            SELECT
                 rlt.Item AS itemID,
                 CASE
                     WHEN COUNT(clt.Entry) > 0 THEN
@@ -1321,7 +1382,7 @@ void AuctionHouseBot::PopulateItemDropChancesForCategoryAndQuality(ItemClass cat
         SELECT itemID,
                0                     AS direct_chance,
                MIN(reference_chance) AS reference_chance
-        FROM chances 
+        FROM chances
         GROUP BY itemID
     )SQL";
 
@@ -1336,7 +1397,7 @@ void AuctionHouseBot::PopulateItemDropChancesForCategoryAndQuality(ItemClass cat
             SELECT DISTINCT Reference AS referenceID FROM creature_loot_template WHERE REFERENCE != 0
         ),
         reference_data AS (
-            SELECT 
+            SELECT
                 rlt.Entry  AS referenceID,
                 rlt.Item   AS itemID,
                 rlt.Chance AS referenceChance,
@@ -1353,11 +1414,11 @@ void AuctionHouseBot::PopulateItemDropChancesForCategoryAndQuality(ItemClass cat
             WHERE it.class IN ({})
             AND it.quality IN ({})
         )
-         
+
         SELECT  itemID,
                 0                     AS direct_chance,
                 MIN(reference_chance) AS reference_chance
-                FROM chances 
+                FROM chances
                 GROUP BY itemID
     )SQL";
 
@@ -1368,9 +1429,9 @@ void AuctionHouseBot::PopulateItemDropChancesForCategoryAndQuality(ItemClass cat
             JOIN item_template it ON clt.Item = it.entry
             WHERE clt.groupid != 0 AND clt.REFERENCE = 0
         )
-        SELECT item_id, 
-                0 AS direct_chance, 
-                CASE 
+        SELECT item_id,
+                0 AS direct_chance,
+                CASE
                     WHEN chance = 0 THEN (1.0 / item_count) * (1 - POWER(1 - (1.0 / item_count), item_count)) * 100
                     WHEN chance != 0 THEN ((1.0 / item_count) * (1 - POWER(1 - (1.0 / item_count), item_count)) * 100) * chance/100
                 END AS reference_chance
@@ -1388,7 +1449,7 @@ void AuctionHouseBot::PopulateItemDropChancesForCategoryAndQuality(ItemClass cat
             FROM item_loot_template ilt
             JOIN item_template it ON it.entry = ilt.Item
             WHERE it.class IN ({}) AND it.quality IN ({}) AND chance != 0
-        UNION ALL 
+        UNION ALL
         SELECT it.entry    AS itemID,
                golt.Chance AS direct_chance,
                0		   AS reference_chance
@@ -1410,8 +1471,8 @@ void AuctionHouseBot::PopulateItemDropChancesForCategoryAndQuality(ItemClass cat
         return;
     }
 
-    // Add drop rate of all results to CachedItemDropRates 
-    auto parseResults = [this](QueryResult result, bool overwriteDropRate) 
+    // Add drop rate of all results to CachedItemDropRates
+    auto parseResults = [this](QueryResult result, bool overwriteDropRate)
     {
         do {
             Field* fields = result->Fetch();
@@ -1427,15 +1488,15 @@ void AuctionHouseBot::PopulateItemDropChancesForCategoryAndQuality(ItemClass cat
                 continue;
 
             if (!fields[1].IsNull())
-                directDropChance = fields[1].Get<double>(); 
+                directDropChance = fields[1].Get<double>();
             if (!fields[2].IsNull())
                 referenceDropChance = fields[2].Get<double>();
-            
+
             // Choose higher of two rates (one is normally 0), then raise to MinDropRate if less than
             double higherDropChance = (directDropChance > referenceDropChance) ? directDropChance : referenceDropChance;
             higherDropChance = (higherDropChance < AdvancedListingRuleUseDropRatesMinDropRate) ? AdvancedListingRuleUseDropRatesMinDropRate : higherDropChance;
 
-            if (CachedItemDropRates[itemID] < higherDropChance) 
+            if (CachedItemDropRates[itemID] < higherDropChance)
                 CachedItemDropRates[itemID] = higherDropChance;
 
         } while (result->NextRow());
@@ -1459,7 +1520,7 @@ void AuctionHouseBot::PopulateItemDropChancesForCategoryAndQuality(ItemClass cat
                     continue;
 
                 // Skip items that haven't been populated yet.
-                if (!CachedItemDropRates.contains(id)) 
+                if (!CachedItemDropRates.contains(id))
                     continue;
 
                 double rate = CachedItemDropRates[id];
@@ -1562,7 +1623,7 @@ void AuctionHouseBot::PopulateQuestRewardItemIDs()
         return;
     }
 
-    do 
+    do
     {
         uint32 id = questRewardsResult->Fetch()->Get<uint32>();
         QuestRewardItemIDs.insert(id);
@@ -1575,7 +1636,7 @@ int AuctionHouseBot::GetItemDropChanceTier(double dropRate)
     {
         double mapDropRate = pair.first;
         int mapTier = pair.second;
-        if (dropRate >= mapDropRate) 
+        if (dropRate >= mapDropRate)
             return mapTier;
     }
 
@@ -1654,7 +1715,8 @@ void AuctionHouseBot::AddNewAuctionBuyerBotBid(std::vector<Player*> AHBPlayers, 
         // Calculate a potential price for the item
         uint64 willingToSpendPerItemPrice = 0;
         uint64 discardBidPrice = 0;
-        CalculateItemValue(prototype, discardBidPrice, willingToSpendPerItemPrice);
+        CalculateItemValue(prototype, discardBidPrice,
+            willingToSpendPerItemPrice, MarketPricingContext::Buyer);
         willingToSpendPerItemPrice = (uint64)((float)willingToSpendPerItemPrice * BuyingBotAcceptablePriceModifier);
         uint64 willingToPayForStackPrice = willingToSpendPerItemPrice * pItem->GetCount();
 
@@ -1805,11 +1867,14 @@ void AuctionHouseBot::Update()
         CyclesBetweenSellAction = urand(CyclesBetweenSellActionMin, CyclesBetweenSellActionMax);
         sellReady = true;
     }
-    
+
     // Only update if a Buy or Sell update cycle has been hit
     if (!buyReady && !sellReady)
         return;
-    
+
+    if (DynamicPricingEnabled)
+        RefreshMarketPriceCache();
+
     // Load all AH Bot Players
     std::vector<std::pair<std::unique_ptr<Player>, std::unique_ptr<WorldSession>>> AHBPlayers;
     AHBPlayers.reserve(AHCharacters.size());
@@ -1836,7 +1901,7 @@ void AuctionHouseBot::Update()
         playersPointerVector.emplace_back(pair.first.get());
 
      // List New Auctions
-     if (sellReady) 
+     if (sellReady)
      {
          if (sWorld->getBoolConfig(CONFIG_ALLOW_TWO_SIDE_INTERACTION_AUCTION) == false)
          {
@@ -1847,7 +1912,7 @@ void AuctionHouseBot::Update()
      }
 
      // Place New Bids
-     if (buyReady && BuyingBotBuyCandidatesPerBuyCycleMin > 0) 
+     if (buyReady && BuyingBotBuyCandidatesPerBuyCycleMin > 0)
      {
          if (sWorld->getBoolConfig(CONFIG_ALLOW_TWO_SIDE_INTERACTION_AUCTION) == false)
          {
@@ -1942,9 +2007,42 @@ void AuctionHouseBot::InitializeConfiguration()
     SetBuyingBotBuyCandidatesPerBuyCycle();
     BuyingBotAcceptablePriceModifier = sConfigMgr->GetOption<float>("AuctionHouseBot.Buyer.AcceptablePriceModifier", 1);
     BuyingBotAlwaysBidMaxCalculatedPrice = sConfigMgr->GetOption<bool>("AuctionHouseBot.Buyer.AlwaysBidMaxCalculatedPrice", false);
+    DynamicPricingEnabled = sConfigMgr->GetOption<bool>("AuctionHouseBot.DynamicPricing.Enabled", true);
+    DynamicPricingUseOnlyPlayerAuctions = sConfigMgr->GetOption<bool>("AuctionHouseBot.DynamicPricing.UseOnlyPlayerAuctions", true);
+    DynamicPricingMinSamples = sConfigMgr->GetOption<uint32>("AuctionHouseBot.DynamicPricing.MinSamples", 3);
+    if (DynamicPricingMinSamples < 1)
+        DynamicPricingMinSamples = 1;
+    DynamicPricingMarketPriceWeight = sConfigMgr->GetOption<float>("AuctionHouseBot.DynamicPricing.MarketPriceWeight", 0.65f);
+    if (DynamicPricingMarketPriceWeight < 0.0f)
+        DynamicPricingMarketPriceWeight = 0.0f;
+    if (DynamicPricingMarketPriceWeight > 1.0f)
+        DynamicPricingMarketPriceWeight = 1.0f;
+    DynamicPricingHistoryDecayFactor = sConfigMgr->GetOption<float>(
+        "AuctionHouseBot.DynamicPricing.HistoryDecayFactor", 0.80f);
+    if (DynamicPricingHistoryDecayFactor < 0.0f)
+        DynamicPricingHistoryDecayFactor = 0.0f;
+    if (DynamicPricingHistoryDecayFactor > 0.99f)
+        DynamicPricingHistoryDecayFactor = 0.99f;
+    DynamicPricingUseHistoricalPriceWhenMarketEmpty =
+        sConfigMgr->GetOption<bool>(
+            "AuctionHouseBot.DynamicPricing.UseHistoricalPriceWhenMarketEmpty",
+            true);
+    LoadDynamicPricingCategoryConfig("MarketPriceWeight",
+        DynamicPricingSellerMarketWeightByCategory,
+        DynamicPricingBuyerMarketWeightByCategory,
+        DynamicPricingMarketPriceWeight,
+        std::max(0.0f, DynamicPricingMarketPriceWeight - 0.20f));
+    LoadDynamicPricingCategoryConfig("SpreadBias",
+        DynamicPricingSellerSpreadBiasByCategory,
+        DynamicPricingBuyerSpreadBiasByCategory,
+        0.50f,
+        0.20f);
     PreventOverpayingForVendorItems = sConfigMgr->GetOption<bool>("AuctionHouseBot.Buyer.PreventOverpayingForVendorItems", true);
-    if (PreventOverpayingForVendorItems)
+    CachedMarketPricesByItemID.clear();
+    if (PreventOverpayingForVendorItems || DynamicPricingEnabled)
         PopulateVendorItemsPrices();
+    else
+        vendorItemsPrices.clear();
     BuyingBotWillBidAgainstPlayers = sConfigMgr->GetOption<bool>("AuctionHouseBot.Buyer.BidAgainstPlayers", false);
 
     // Stack Ratios
@@ -2281,6 +2379,7 @@ void AuctionHouseBot::GetConfigMinAndMax(std::string config, uint32& min, uint32
 void AuctionHouseBot::AddCharacters(std::string characterGUIDString)
 {
     AHCharacters.clear();
+    AHBotCharacterGUIDs.clear();
     std::string delimitedValue;
     std::stringstream characterGUIDStream;
     std::set<uint32> characterGUIDs;
@@ -2335,6 +2434,7 @@ void AuctionHouseBot::AddCharacters(std::string characterGUIDString)
         uint32 account = fields[1].Get<uint32>();
         AuctionHouseBotCharacter curChar = AuctionHouseBotCharacter(account, guid);
         AHCharacters.push_back(curChar);
+        AHBotCharacterGUIDs.insert(guid);
     } while (queryResult->NextRow());
 }
 
@@ -2492,15 +2592,110 @@ const char* AuctionHouseBot::GetCategoryName(ItemClass category)
     }
 }
 
+void AuctionHouseBot::LoadDynamicPricingCategoryConfig(
+    std::string const& suffix, float* sellerValues, float* buyerValues,
+    float sellerDefault, float buyerDefault)
+{
+    for (int category = 0; category < MAX_ITEM_CLASS; ++category)
+    {
+        std::string sellerKey = std::string("AuctionHouseBot.DynamicPricing.") +
+            suffix + ".Seller." + GetCategoryName(ItemClass(category));
+        std::string buyerKey = std::string("AuctionHouseBot.DynamicPricing.") +
+            suffix + ".Buyer." + GetCategoryName(ItemClass(category));
+
+        sellerValues[category] = sConfigMgr->GetOption<float>(
+            sellerKey.c_str(), sellerDefault);
+        buyerValues[category] = sConfigMgr->GetOption<float>(
+            buyerKey.c_str(), buyerDefault);
+
+        sellerValues[category] = std::clamp(sellerValues[category], 0.0f, 1.0f);
+        buyerValues[category] = std::clamp(buyerValues[category], 0.0f, 1.0f);
+    }
+}
+
+float AuctionHouseBot::GetDynamicPricingMarketWeight(
+    ItemClass itemClass, MarketPricingContext pricingContext) const
+{
+    uint32 category = static_cast<uint32>(itemClass);
+    if (category >= MAX_ITEM_CLASS)
+        return DynamicPricingMarketPriceWeight;
+
+    return pricingContext == MarketPricingContext::Seller ?
+        DynamicPricingSellerMarketWeightByCategory[category] :
+        DynamicPricingBuyerMarketWeightByCategory[category];
+}
+
+float AuctionHouseBot::GetDynamicPricingSpreadBias(
+    ItemClass itemClass, MarketPricingContext pricingContext) const
+{
+    uint32 category = static_cast<uint32>(itemClass);
+    if (category >= MAX_ITEM_CLASS)
+        return pricingContext == MarketPricingContext::Seller ? 0.50f : 0.20f;
+
+    return pricingContext == MarketPricingContext::Seller ?
+        DynamicPricingSellerSpreadBiasByCategory[category] :
+        DynamicPricingBuyerSpreadBiasByCategory[category];
+}
+
+bool AuctionHouseBot::GetObservedMarketPrice(ItemTemplate const* itemProto,
+    MarketPricingContext pricingContext, uint64& observedMarketPrice) const
+{
+    if (!itemProto)
+        return false;
+
+    auto marketPriceItr = CachedMarketPricesByItemID.find(itemProto->ItemId);
+    if (marketPriceItr == CachedMarketPricesByItemID.end() ||
+        marketPriceItr->second.SampleCount < DynamicPricingMinSamples)
+    {
+        return false;
+    }
+
+    MarketPriceStats const& stats = marketPriceItr->second;
+    uint64 marketFloor = stats.LowestBuyoutPerItem > 0 ?
+        stats.LowestBuyoutPerItem : stats.AverageBuyoutPerItem;
+    if (marketFloor == 0)
+        return false;
+
+    uint64 marketCeiling = stats.HighestBuyoutPerItem > marketFloor ?
+        stats.HighestBuyoutPerItem : stats.AverageBuyoutPerItem;
+    if (marketCeiling < marketFloor)
+        marketCeiling = marketFloor;
+
+    uint64 marketSpread = stats.SpreadPerItem;
+    if (marketSpread == 0 && stats.AverageBuyoutPerItem > marketFloor)
+        marketSpread = stats.AverageBuyoutPerItem - marketFloor;
+
+    observedMarketPrice = marketFloor;
+    if (marketSpread > 0)
+    {
+        observedMarketPrice += static_cast<uint64>(std::llround(
+            static_cast<double>(marketSpread) * GetDynamicPricingSpreadBias(
+                ItemClass(itemProto->Class), pricingContext)));
+    }
+
+    if (observedMarketPrice > marketCeiling)
+        observedMarketPrice = marketCeiling;
+
+    return observedMarketPrice > 0;
+}
+
 void AuctionHouseBot::PopulateVendorItemsPrices()
 {
     // Load vendor items' prices into a vector for fast lookup
     QueryResult r = WorldDatabase.Query("SELECT MAX(entry) FROM item_template");
+    if (!r)
+        return;
+
     Field* f = r->Fetch();
     uint32_t numItems = f[0].Get<uint32>();
-    vendorItemsPrices = std::vector<uint32>(numItems, UINT32_MAX);
-    
-    QueryResult result = WorldDatabase.Query("SELECT v.entry, MIN(v.SellPrice) AS SellPrice FROM item_template v JOIN npc_vendor p ON v.entry = p.item WHERE v.class != {} GROUP BY v.entry", ITEM_CLASS_TRADE_GOODS);
+    vendorItemsPrices = std::vector<uint32>(numItems + 1, UINT32_MAX);
+
+    QueryResult result = WorldDatabase.Query(
+        "SELECT v.entry, MIN(v.BuyPrice) AS BuyPrice "
+        "FROM item_template v "
+        "JOIN npc_vendor p ON v.entry = p.item "
+        "WHERE p.ExtendedCost = 0 AND v.BuyPrice > 0 "
+        "GROUP BY v.entry");
     if (result)
     {
         do
@@ -2508,8 +2703,130 @@ void AuctionHouseBot::PopulateVendorItemsPrices()
             Field* pFields = result->Fetch();
             uint32_t itemID = pFields[0].Get<uint32>();
             uint32_t itemPrice = pFields[1].Get<uint32>();
-            vendorItemsPrices[itemID] = itemPrice;
-        } while (result->NextRow()); 
+            if (itemID < vendorItemsPrices.size())
+                vendorItemsPrices[itemID] = itemPrice;
+        } while (result->NextRow());
+    }
+}
+
+void AuctionHouseBot::RefreshMarketPriceCache()
+{
+    if (!DynamicPricingEnabled)
+    {
+        CachedMarketPricesByItemID.clear();
+        return;
+    }
+
+    std::unordered_map<uint32, MarketPriceStats> previousMarketPrices =
+        CachedMarketPricesByItemID;
+    CachedMarketPricesByItemID.clear();
+
+    std::unordered_map<uint32, MarketPriceAccumulator> marketPriceAccumulators;
+
+    auto accumulateMarketData =
+        [this, &marketPriceAccumulators](AuctionHouseObject* auctionHouse)
+    {
+        if (!auctionHouse)
+            return;
+
+        for (auto const& [auctionId, auction] : auctionHouse->GetAuctions())
+        {
+            (void)auctionId;
+
+            if (!auction || auction->buyout == 0 || auction->itemCount == 0)
+                continue;
+
+            if (DynamicPricingUseOnlyPlayerAuctions &&
+                IsAuctionOwnedByBot(auction->owner))
+            {
+                continue;
+            }
+
+            marketPriceAccumulators[auction->item_template].AddSample(
+                auction->buyout, auction->itemCount);
+        }
+    };
+
+    accumulateMarketData(sAuctionMgr->GetAuctionsMap(AllianceConfig.GetAHFID()));
+    accumulateMarketData(sAuctionMgr->GetAuctionsMap(HordeConfig.GetAHFID()));
+    accumulateMarketData(sAuctionMgr->GetAuctionsMap(NeutralConfig.GetAHFID()));
+
+    for (auto const& [itemID, accumulator] : marketPriceAccumulators)
+    {
+        if (accumulator.TotalItemCount == 0)
+            continue;
+
+        MarketPriceStats stats;
+        stats.SampleCount = accumulator.SampleCount;
+        stats.LowestBuyoutPerItem = accumulator.LowestBuyoutPerItem;
+        stats.AverageBuyoutPerItem =
+            accumulator.TotalBuyout / accumulator.TotalItemCount;
+        stats.HighestBuyoutPerItem = accumulator.HighestBuyoutPerItem;
+        stats.SpreadPerItem =
+            stats.HighestBuyoutPerItem > stats.LowestBuyoutPerItem ?
+            stats.HighestBuyoutPerItem - stats.LowestBuyoutPerItem :
+            stats.AverageBuyoutPerItem > stats.LowestBuyoutPerItem ?
+            stats.AverageBuyoutPerItem - stats.LowestBuyoutPerItem : 0;
+
+        auto previousPriceItr = previousMarketPrices.find(itemID);
+        if (previousPriceItr != previousMarketPrices.end())
+        {
+            float previousWeight = DynamicPricingHistoryDecayFactor;
+            float currentWeight = 1.0f - previousWeight;
+            stats.SampleCount = std::max<uint32>(
+                1,
+                static_cast<uint32>(std::lround(
+                    (static_cast<double>(previousPriceItr->second.SampleCount) *
+                        previousWeight) +
+                    (static_cast<double>(stats.SampleCount) * currentWeight))));
+            stats.LowestBuyoutPerItem = std::max<uint64>(
+                1,
+                static_cast<uint64>(std::llround(
+                    (static_cast<double>(previousPriceItr->second.LowestBuyoutPerItem) *
+                        previousWeight) +
+                    (static_cast<double>(stats.LowestBuyoutPerItem) *
+                        currentWeight))));
+            stats.AverageBuyoutPerItem = std::max<uint64>(
+                stats.LowestBuyoutPerItem,
+                static_cast<uint64>(std::llround(
+                    (static_cast<double>(previousPriceItr->second.AverageBuyoutPerItem) *
+                        previousWeight) +
+                    (static_cast<double>(stats.AverageBuyoutPerItem) *
+                        currentWeight))));
+            stats.HighestBuyoutPerItem = std::max<uint64>(
+                stats.AverageBuyoutPerItem,
+                static_cast<uint64>(std::llround(
+                    (static_cast<double>(previousPriceItr->second.HighestBuyoutPerItem) *
+                        previousWeight) +
+                    (static_cast<double>(stats.HighestBuyoutPerItem) *
+                        currentWeight))));
+            stats.SpreadPerItem =
+                stats.HighestBuyoutPerItem > stats.LowestBuyoutPerItem ?
+                stats.HighestBuyoutPerItem - stats.LowestBuyoutPerItem : 0;
+        }
+
+        CachedMarketPricesByItemID[itemID] = stats;
+    }
+
+    if (!DynamicPricingUseHistoricalPriceWhenMarketEmpty)
+        return;
+
+    for (auto const& [itemID, previousStats] : previousMarketPrices)
+    {
+        if (CachedMarketPricesByItemID.find(itemID) !=
+            CachedMarketPricesByItemID.end())
+        {
+            continue;
+        }
+
+        MarketPriceStats decayedStats = previousStats;
+        decayedStats.SampleCount = static_cast<uint32>(std::floor(
+            static_cast<double>(decayedStats.SampleCount) *
+            DynamicPricingHistoryDecayFactor));
+        if (decayedStats.SampleCount < 1)
+            continue;
+
+        CachedMarketPricesByItemID[itemID] = decayedStats;
     }
 }
 
@@ -2548,6 +2865,21 @@ bool AuctionHouseBot::IsItemQuestReward(uint32 itemID)
     return (QuestRewardItemIDs.find(itemID) != QuestRewardItemIDs.end());
 }
 
+bool AuctionHouseBot::IsAuctionOwnedByBot(ObjectGuid ownerGuid) const
+{
+    return AHBotCharacterGUIDs.find(ownerGuid.GetCounter()) !=
+        AHBotCharacterGUIDs.end();
+}
+
+uint32 AuctionHouseBot::GetVendorPriceForItem(uint32 itemID) const
+{
+    if (itemID >= vendorItemsPrices.size())
+        return 0;
+
+    return vendorItemsPrices[itemID] == UINT32_MAX ? 0 :
+        vendorItemsPrices[itemID];
+}
+
 bool AuctionHouseBot::IsItemCrafted(uint32 itemID)
 {
     return (ItemIDsProducedByRecipes.find(itemID) != ItemIDsProducedByRecipes.end());
@@ -2562,13 +2894,13 @@ bool AuctionHouseBot::IsItemCategoryQualityInDBDropRatesConfig(ItemTemplate cons
     {
         case ITEM_CLASS_WEAPON:
             return (AdvancedListingRuleUseDropRatesWeaponEnabled &&
-                    AdvancedListingRuleUseDropRatesWeaponAffectedQualities.contains(proto->Quality));
+                    AdvancedListingRuleUseDropRatesWeaponAffectedQualities.find(proto->Quality) != AdvancedListingRuleUseDropRatesWeaponAffectedQualities.end());
         case ITEM_CLASS_ARMOR:
             return (AdvancedListingRuleUseDropRatesArmorEnabled &&
-                    AdvancedListingRuleUseDropRatesArmorAffectedQualities.contains(proto->Quality));
+                    AdvancedListingRuleUseDropRatesArmorAffectedQualities.find(proto->Quality) != AdvancedListingRuleUseDropRatesArmorAffectedQualities.end());
         case ITEM_CLASS_RECIPE:
             return (AdvancedListingRuleUseDropRatesRecipeEnabled &&
-                    AdvancedListingRuleUseDropRatesRecipeAffectedQualities.contains(proto->Quality));
+                    AdvancedListingRuleUseDropRatesRecipeAffectedQualities.find(proto->Quality) != AdvancedListingRuleUseDropRatesRecipeAffectedQualities.end());
         default:
             return false;
     }

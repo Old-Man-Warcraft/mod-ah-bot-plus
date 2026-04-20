@@ -313,6 +313,121 @@ AuctionHouseBot.Buyer.PreventOverpayingForVendorItems = true
 AuctionHouseBot.Buyer.BidAgainstPlayers = false
 
 ###############################################################################
+#    AuctionHouseBot.DynamicPricing.Enabled
+#        When enabled, the bot will inspect the live auction house and blend
+#        its internal pricing model with observed player market prices.
+#        This helps the bot react to real supply and demand instead of relying
+#        only on static multipliers.
+#    Default: true
+#
+#    AuctionHouseBot.DynamicPricing.UseOnlyPlayerAuctions
+#        If true, only player-owned auctions are used when learning market
+#        prices. This keeps the bot from chasing its own listings.
+#    Default: true
+#
+#    AuctionHouseBot.DynamicPricing.MinSamples
+#        Minimum number of matching live auctions required before the market
+#        price is trusted for an item.
+#    Default: 3
+#
+#    AuctionHouseBot.DynamicPricing.MarketPriceWeight
+#        How strongly observed market prices influence the bot's calculated
+#        buyout price.
+#       Examples: 0.0 = static formula only
+#                 0.5 = equal blend of static formula and live market
+#                 1.0 = live market only
+#    Default: 0.65
+#
+#    AuctionHouseBot.DynamicPricing.HistoryDecayFactor
+#        How much of the previous market snapshot is retained each refresh.
+#        Higher values react more slowly but prevent sharp price swings.
+#    Default: 0.80
+#
+#    AuctionHouseBot.DynamicPricing.UseHistoricalPriceWhenMarketEmpty
+#        If true, the bot will keep using decayed historical market data when
+#        an item temporarily has no live auctions.
+#    Default: true
+#
+#    AuctionHouseBot.DynamicPricing.MarketPriceWeight.(Seller|Buyer).*
+#        Optional per-category overrides for how strongly market prices affect
+#        seller listings versus buyer valuation.
+#
+#    AuctionHouseBot.DynamicPricing.SpreadBias.(Seller|Buyer).*
+#        Chooses where inside the observed market spread the bot targets its
+#        price for each category. 0.0 hugs the cheapest listing, 1.0 hugs the
+#        most expensive observed listing.
+###############################################################################
+
+AuctionHouseBot.DynamicPricing.Enabled = true
+AuctionHouseBot.DynamicPricing.UseOnlyPlayerAuctions = true
+AuctionHouseBot.DynamicPricing.MinSamples = 3
+AuctionHouseBot.DynamicPricing.MarketPriceWeight = 0.65
+AuctionHouseBot.DynamicPricing.HistoryDecayFactor = 0.80
+AuctionHouseBot.DynamicPricing.UseHistoricalPriceWhenMarketEmpty = true
+
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Seller.Consumable = 0.80
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Buyer.Consumable = 0.60
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Seller.Container = 0.55
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Buyer.Container = 0.35
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Seller.Weapon = 0.50
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Buyer.Weapon = 0.30
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Seller.Gem = 0.85
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Buyer.Gem = 0.65
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Seller.Armor = 0.50
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Buyer.Armor = 0.30
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Seller.Reagent = 0.90
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Buyer.Reagent = 0.70
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Seller.Projectile = 0.70
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Buyer.Projectile = 0.50
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Seller.TradeGood = 0.90
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Buyer.TradeGood = 0.70
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Seller.Generic = 0.55
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Buyer.Generic = 0.35
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Seller.Recipe = 0.45
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Buyer.Recipe = 0.25
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Seller.Quiver = 0.50
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Buyer.Quiver = 0.30
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Seller.Quest = 0.30
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Buyer.Quest = 0.10
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Seller.Key = 0.30
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Buyer.Key = 0.10
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Seller.Misc = 0.55
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Buyer.Misc = 0.35
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Seller.Glyph = 0.85
+AuctionHouseBot.DynamicPricing.MarketPriceWeight.Buyer.Glyph = 0.65
+
+AuctionHouseBot.DynamicPricing.SpreadBias.Seller.Consumable = 0.25
+AuctionHouseBot.DynamicPricing.SpreadBias.Buyer.Consumable = 0.05
+AuctionHouseBot.DynamicPricing.SpreadBias.Seller.Container = 0.45
+AuctionHouseBot.DynamicPricing.SpreadBias.Buyer.Container = 0.15
+AuctionHouseBot.DynamicPricing.SpreadBias.Seller.Weapon = 0.65
+AuctionHouseBot.DynamicPricing.SpreadBias.Buyer.Weapon = 0.25
+AuctionHouseBot.DynamicPricing.SpreadBias.Seller.Gem = 0.30
+AuctionHouseBot.DynamicPricing.SpreadBias.Buyer.Gem = 0.10
+AuctionHouseBot.DynamicPricing.SpreadBias.Seller.Armor = 0.65
+AuctionHouseBot.DynamicPricing.SpreadBias.Buyer.Armor = 0.25
+AuctionHouseBot.DynamicPricing.SpreadBias.Seller.Reagent = 0.20
+AuctionHouseBot.DynamicPricing.SpreadBias.Buyer.Reagent = 0.05
+AuctionHouseBot.DynamicPricing.SpreadBias.Seller.Projectile = 0.25
+AuctionHouseBot.DynamicPricing.SpreadBias.Buyer.Projectile = 0.05
+AuctionHouseBot.DynamicPricing.SpreadBias.Seller.TradeGood = 0.20
+AuctionHouseBot.DynamicPricing.SpreadBias.Buyer.TradeGood = 0.05
+AuctionHouseBot.DynamicPricing.SpreadBias.Seller.Generic = 0.45
+AuctionHouseBot.DynamicPricing.SpreadBias.Buyer.Generic = 0.15
+AuctionHouseBot.DynamicPricing.SpreadBias.Seller.Recipe = 0.75
+AuctionHouseBot.DynamicPricing.SpreadBias.Buyer.Recipe = 0.25
+AuctionHouseBot.DynamicPricing.SpreadBias.Seller.Quiver = 0.40
+AuctionHouseBot.DynamicPricing.SpreadBias.Buyer.Quiver = 0.15
+AuctionHouseBot.DynamicPricing.SpreadBias.Seller.Quest = 0.25
+AuctionHouseBot.DynamicPricing.SpreadBias.Buyer.Quest = 0.05
+AuctionHouseBot.DynamicPricing.SpreadBias.Seller.Key = 0.25
+AuctionHouseBot.DynamicPricing.SpreadBias.Buyer.Key = 0.05
+AuctionHouseBot.DynamicPricing.SpreadBias.Seller.Misc = 0.55
+AuctionHouseBot.DynamicPricing.SpreadBias.Buyer.Misc = 0.20
+AuctionHouseBot.DynamicPricing.SpreadBias.Seller.Glyph = 0.40
+AuctionHouseBot.DynamicPricing.SpreadBias.Buyer.Glyph = 0.10
+
+###############################################################################
 #    AuctionHouseBot.ListProportion.Category*.Quality*
 #        Determines how many of the listings, proportionally, show up as new auctions
 #		 "0" will mean the item classification never shows up.  Values must be whole numbers.

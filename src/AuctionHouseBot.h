@@ -25,6 +25,10 @@
 #include "ObjectGuid.h"
 
 #include <map>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 struct AuctionEntry;
@@ -39,6 +43,21 @@ struct ListProportionNode
     uint32 ItemClassID = 0;
     uint32 ItemQualityID = 0;
     uint32 Proportion = 0;
+};
+
+struct MarketPriceStats
+{
+    uint32 SampleCount = 0;
+    uint64 LowestBuyoutPerItem = 0;
+    uint64 AverageBuyoutPerItem = 0;
+    uint64 HighestBuyoutPerItem = 0;
+    uint64 SpreadPerItem = 0;
+};
+
+enum class MarketPricingContext : uint8
+{
+    Seller,
+    Buyer
 };
 
 class FactionSpecificAuctionHouseConfig
@@ -153,7 +172,19 @@ private:
     float BuyingBotAcceptablePriceModifier;
     bool BuyingBotAlwaysBidMaxCalculatedPrice;
     bool BuyingBotWillBidAgainstPlayers;
+    bool DynamicPricingEnabled;
+    bool DynamicPricingUseOnlyPlayerAuctions;
+    uint32 DynamicPricingMinSamples;
+    float DynamicPricingMarketPriceWeight;
+    float DynamicPricingHistoryDecayFactor;
+    bool DynamicPricingUseHistoricalPriceWhenMarketEmpty;
+    float DynamicPricingSellerMarketWeightByCategory[MAX_ITEM_CLASS] = {};
+    float DynamicPricingBuyerMarketWeightByCategory[MAX_ITEM_CLASS] = {};
+    float DynamicPricingSellerSpreadBiasByCategory[MAX_ITEM_CLASS] = {};
+    float DynamicPricingBuyerSpreadBiasByCategory[MAX_ITEM_CLASS] = {};
+    std::unordered_map<uint32, MarketPriceStats> CachedMarketPricesByItemID;
     std::vector<uint32> vendorItemsPrices;
+    std::unordered_set<ObjectGuid::LowType> AHBotCharacterGUIDs;
     std::string AHCharactersGUIDsForQuery;
     uint32 ItemsPerCycle;
     bool DisabledItemTextFilter;
@@ -344,7 +375,8 @@ public:
     const char* GetQualityName(ItemQualities quality);
     const char* GetCategoryName(ItemClass category);
     uint32 GetStackSizeForItem(ItemTemplate const* itemProto) const;
-    void CalculateItemValue(ItemTemplate const* itemProto, uint64& outBidPrice, uint64& outBuyoutPrice);
+    void CalculateItemValue(ItemTemplate const* itemProto, uint64& outBidPrice, uint64& outBuyoutPrice,
+        MarketPricingContext pricingContext = MarketPricingContext::Seller);
     void PopulateItemDropChances();
     void PopulateItemDropChancesForCategoryAndQuality(ItemClass category, std::string qualities);
     void InitializeAdvancedListingRuleUseDropRatesTiers();
@@ -363,8 +395,19 @@ public:
     uint32 GetRandomItemIDForListing();
     void AddNewAuctions(std::vector<Player*> AHBPlayers, FactionSpecificAuctionHouseConfig* config);
     void AddNewAuctionBuyerBotBid(std::vector<Player*> AHBPlayers, FactionSpecificAuctionHouseConfig* config);
+    void RefreshMarketPriceCache();
+    void LoadDynamicPricingCategoryConfig(std::string const& suffix, float* sellerValues,
+        float* buyerValues, float sellerDefault, float buyerDefault);
     void PopulateVendorItemsPrices();
     void CleanupExpiredAuctionItems();
+    bool IsAuctionOwnedByBot(ObjectGuid ownerGuid) const;
+    uint32 GetVendorPriceForItem(uint32 itemID) const;
+    float GetDynamicPricingMarketWeight(ItemClass itemClass,
+        MarketPricingContext pricingContext) const;
+    float GetDynamicPricingSpreadBias(ItemClass itemClass,
+        MarketPricingContext pricingContext) const;
+    bool GetObservedMarketPrice(ItemTemplate const* itemProto,
+        MarketPricingContext pricingContext, uint64& observedMarketPrice) const;
 
     template <typename ValueType>
     void AddItemValuePairsToItemIDMap(std::unordered_map<uint32, ValueType>& workingValueToItemIDMap, std::string valueToItemIDMap);
