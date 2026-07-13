@@ -141,6 +141,21 @@ AuctionHouseBot::AuctionHouseBot() :
     RandomStackIncrementKey(1),
     RandomStackIncrementMisc(1),
     RandomStackIncrementGlyph(1),
+    MaximumStackSizeConsumable(0),
+    MaximumStackSizeContainer(0),
+    MaximumStackSizeWeapon(0),
+    MaximumStackSizeGem(0),
+    MaximumStackSizeArmor(0),
+    MaximumStackSizeReagent(0),
+    MaximumStackSizeProjectile(0),
+    MaximumStackSizeTradeGood(0),
+    MaximumStackSizeGeneric(0),
+    MaximumStackSizeRecipe(0),
+    MaximumStackSizeQuiver(0),
+    MaximumStackSizeQuest(0),
+    MaximumStackSizeKey(0),
+    MaximumStackSizeMisc(0),
+    MaximumStackSizeGlyph(0),
     PriceMultiplierCategoryConsumable(1),
     PriceMultiplierCategoryContainer(1),
     PriceMultiplierCategoryWeapon(1),
@@ -383,19 +398,43 @@ uint32 AuctionHouseBot::GetStackSizeForItem(ItemTemplate const* itemProto) const
         case ITEM_CLASS_GLYPH:          stackIncrement = RandomStackIncrementGlyph; break;
         default:                        stackIncrement = 1; break;
     }
+    stackIncrement = std::max(stackIncrement, (uint32)1);
+
+    uint32 configStackSizeMax = 0;
+    switch (itemProto->Class)
+    {
+        case ITEM_CLASS_CONSUMABLE:     configStackSizeMax = MaximumStackSizeConsumable; break;
+        case ITEM_CLASS_CONTAINER:      configStackSizeMax = MaximumStackSizeContainer; break;
+        case ITEM_CLASS_WEAPON:         configStackSizeMax = MaximumStackSizeWeapon; break;
+        case ITEM_CLASS_GEM:            configStackSizeMax = MaximumStackSizeGem; break;
+        case ITEM_CLASS_REAGENT:        configStackSizeMax = MaximumStackSizeReagent; break;
+        case ITEM_CLASS_ARMOR:          configStackSizeMax = MaximumStackSizeArmor; break;
+        case ITEM_CLASS_PROJECTILE:     configStackSizeMax = MaximumStackSizeProjectile; break;
+        case ITEM_CLASS_TRADE_GOODS:    configStackSizeMax = MaximumStackSizeTradeGood; break;
+        case ITEM_CLASS_GENERIC:        configStackSizeMax = MaximumStackSizeGeneric; break;
+        case ITEM_CLASS_RECIPE:         configStackSizeMax = MaximumStackSizeRecipe; break;
+        case ITEM_CLASS_QUIVER:         configStackSizeMax = MaximumStackSizeQuiver; break;
+        case ITEM_CLASS_QUEST:          configStackSizeMax = MaximumStackSizeQuest; break;
+        case ITEM_CLASS_KEY:            configStackSizeMax = MaximumStackSizeKey; break;
+        case ITEM_CLASS_MISC:           configStackSizeMax = MaximumStackSizeMisc; break;
+        case ITEM_CLASS_GLYPH:          configStackSizeMax = MaximumStackSizeGlyph; break;
+        default:                        configStackSizeMax = 0; break;
+    }
 
     if (stackRatio > urand(0, 99))
     {
-        uint32 maxStackSize = itemProto->GetMaxStackSize();
-        uint32 numOfPossibleStackIncrements = (uint32)std::ceil((float)maxStackSize / (float)stackIncrement);
+        uint32 maxPossibleStackSize = itemProto->GetMaxStackSize();
+        if (configStackSizeMax != 0)
+            maxPossibleStackSize = std::min(configStackSizeMax, maxPossibleStackSize);
+        uint32 numOfPossibleStackIncrements = (uint32)std::ceil((float)maxPossibleStackSize / (float)stackIncrement);
         uint32 minimumStackIncrements = 1;
         if (IsCommodityListing(itemProto) && numOfPossibleStackIncrements > 1)
             minimumStackIncrements = std::max<uint32>(1, (numOfPossibleStackIncrements + 1) / 2);
 
         uint32 numOfStacks = urand(minimumStackIncrements, numOfPossibleStackIncrements);
         uint32 randomStackSize = numOfStacks * stackIncrement;
-        if (randomStackSize > maxStackSize)
-            return maxStackSize;
+        if (randomStackSize > maxPossibleStackSize)
+            return maxPossibleStackSize;
         else
             return randomStackSize;
     }
@@ -472,7 +511,10 @@ void AuctionHouseBot::CalculateItemValue(ItemTemplate const* itemProto,
     default: break;
     }
 
-    float classQualityPriceMultiplier = PriceMultiplierCategoryQuality[itemProto->Class][itemProto->Quality];
+    // Custom items missing from Item.dbc skip the core's class/quality validation, so bounds check before indexing
+    float classQualityPriceMultiplier = 1;
+    if (itemProto->Class < MAX_ITEM_CLASS && itemProto->Quality < MAX_ITEM_QUALITY)
+        classQualityPriceMultiplier = PriceMultiplierCategoryQuality[itemProto->Class][itemProto->Quality];
 
     float advancedPricingMultiplier = GetAdvancedPricingMultiplier(itemProto);
 
@@ -1208,6 +1250,11 @@ void AuctionHouseBot::AddNewAuctions(std::vector<Player*> AHBPlayers, FactionSpe
 
         while (batchCount < 500 && itemsGenerated < newItemsToListCount)
         {
+            // GetRandomItemIDForListing can disable the seller mid-cycle, and every failed attempt must count
+            // against the batch limit or a misconfigured item list spins this loop forever on the world thread
+            if (!SellingBotEnabled)
+                break;
+
             // Either generate a new item ID to list, or grab from the remaining list
             uint32 itemID;
             if (ActiveListMultipleItemID != 0)
@@ -1219,6 +1266,8 @@ void AuctionHouseBot::AddNewAuctions(std::vector<Player*> AHBPlayers, FactionSpe
                 {
                     if (debug_Out)
                         LOG_ERROR("module", "AHSeller: prototype == NULL");
+                    ActiveListMultipleItemID = 0;
+                    batchCount++;
                     continue;
                 }
 
@@ -1233,6 +1282,7 @@ void AuctionHouseBot::AddNewAuctions(std::vector<Player*> AHBPlayers, FactionSpe
                 {
                     if (debug_Out)
                         LOG_ERROR("module", "AHSeller: Item::CreateItem() failed as the ItemID is 0");
+                    batchCount++;
                     continue;
                 }
 
@@ -1241,6 +1291,7 @@ void AuctionHouseBot::AddNewAuctions(std::vector<Player*> AHBPlayers, FactionSpe
                 {
                     if (debug_Out)
                         LOG_ERROR("module", "AHSeller: prototype == NULL");
+                    batchCount++;
                     continue;
                 }
 
@@ -1249,7 +1300,11 @@ void AuctionHouseBot::AddNewAuctions(std::vector<Player*> AHBPlayers, FactionSpe
                     bool foundDBDropRatesItem = HandleAdvancedListingRuleUseDropRates(prototype);
                     if (foundDBDropRatesItem)
                         itemID = prototype->ItemId;
-                    else continue;
+                    else
+                    {
+                        batchCount++;
+                        continue;
+                    }
                 }
 
                 if (ItemListProportionMultipliedItemIDs.find(itemID) != ItemListProportionMultipliedItemIDs.end() &&
@@ -1323,6 +1378,10 @@ bool AuctionHouseBot::HandleAdvancedListingRuleUseDropRates(ItemTemplate const*&
 {
     // The AHBot has chosen a rare/epic armor/weapon/recipe, so select another item
     //   of that type based on drop rates. This way ListProportions are respected.
+
+    // Custom items missing from Item.dbc skip the core's class/quality validation, so bounds check before indexing
+    if (proto->Class >= ItemTiersByClassAndQuality.size() || proto->Quality >= ItemTiersByClassAndQuality[proto->Class].size())
+        return false;
 
     // Roll for rarity tier
     double r = 100.0 * (urand(0, INT32_MAX) / static_cast<double>(INT32_MAX));
@@ -1627,7 +1686,11 @@ void AuctionHouseBot::PopulateItemDropChancesForCategoryAndQuality(ItemClass cat
             for (uint32 id : candidates)
             {
                 ItemTemplate const* proto = sObjectMgr->GetItemTemplate(id);
-                if (!IsItemCategoryQualityInDBDropRatesConfig(proto))
+                if (!proto || !IsItemCategoryQualityInDBDropRatesConfig(proto))
+                    continue;
+
+                // Custom items missing from Item.dbc skip the core's class/quality validation, so bounds check
+                if (proto->Class >= ItemTiersByClassAndQuality.size() || proto->Quality >= ItemTiersByClassAndQuality[proto->Class].size())
                     continue;
 
                 // Skip items that haven't been populated yet.
@@ -1827,6 +1890,12 @@ void AuctionHouseBot::AddNewAuctionBuyerBotBid(std::vector<Player*> AHBPlayers, 
 
         // get item prototype
         ItemTemplate const* prototype = sObjectMgr->GetItemTemplate(auction->item_template);
+        if (!prototype)
+        {
+            if (debug_Out)
+                LOG_ERROR("module", "AHBuyer: Item template {} for auction {} does not exist, skipping", auction->item_template, auction->Id);
+            continue;
+        }
 
         // Calculate a potential price for the item
         uint64 willingToSpendPerItemPrice = 0;
@@ -1863,16 +1932,18 @@ void AuctionHouseBot::AddNewAuctionBuyerBotBid(std::vector<Player*> AHBPlayers, 
             }
         }
 
-        // Check that the item isn't listed above Vendor sell price
+        // Check that the item isn't listed above Vendor sell price. Out-of-range entries (items added after the
+        // price table was built) get UINT32_MAX, which behaves the same as "not sold by a vendor"
         bool preventedOverpayingForVendorItem = false;
-        if (PreventOverpayingForVendorItems && vendorItemsPrices[prototype->ItemId] > 0)
+        uint32 vendorSellPrice = prototype->ItemId < vendorItemsPrices.size() ? vendorItemsPrices[prototype->ItemId] : UINT32_MAX;
+        if (PreventOverpayingForVendorItems && vendorSellPrice > 0)
         {
-            if (doBuyout && auction->buyout > vendorItemsPrices[prototype->ItemId])
+            if (doBuyout && auction->buyout > vendorSellPrice)
             {
                 doBuyout = false;
                 preventedOverpayingForVendorItem = true;
             }
-            if (doBid && calcBidAmount > vendorItemsPrices[prototype->ItemId])
+            if (doBid && calcBidAmount > vendorSellPrice)
             {
                 doBid = false;
                 preventedOverpayingForVendorItem = true;
@@ -1894,7 +1965,7 @@ void AuctionHouseBot::AddNewAuctionBuyerBotBid(std::vector<Player*> AHBPlayers, 
             LOG_INFO("module", "AHBuyer: Vendor Buy Price: {}", prototype->BuyPrice);
             LOG_INFO("module", "AHBuyer: Vendor Sell Price (Base): {}", prototype->SellPrice);
             if (PreventOverpayingForVendorItems == true)
-                LOG_INFO("module", "AHBuyer: Vender Sell Price (Vendor): {}", vendorItemsPrices[prototype->ItemId]);
+                LOG_INFO("module", "AHBuyer: Vender Sell Price (Vendor): {}", vendorSellPrice);
             LOG_INFO("module", "AHBuyer: Deposit: {}", auction->deposit);
             LOG_INFO("module", "AHBuyer: Bonding: {}", prototype->Bonding);
             LOG_INFO("module", "AHBuyer: Quality: {}", prototype->Quality);
@@ -2178,7 +2249,7 @@ void AuctionHouseBot::InitializeConfiguration()
     RandomStackRatioMisc = GetRandomStackValue("AuctionHouseBot.ListingStack.RandomRatio.Misc", 100);
     RandomStackRatioGlyph = GetRandomStackValue("AuctionHouseBot.ListingStack.RandomRatio.Glyph", 0);
 
-    // Stack Ratios
+    // Stack Increments
     RandomStackIncrementConsumable = GetRandomStackIncrementValue("AuctionHouseBot.ListingStack.RandomStackIncrement.Consumable", 5);
     RandomStackIncrementContainer = GetRandomStackIncrementValue("AuctionHouseBot.ListingStack.RandomStackIncrement.Container", 1);
     RandomStackIncrementWeapon = GetRandomStackIncrementValue("AuctionHouseBot.ListingStack.RandomStackIncrement.Weapon", 1);
@@ -2194,6 +2265,23 @@ void AuctionHouseBot::InitializeConfiguration()
     RandomStackIncrementKey = GetRandomStackIncrementValue("AuctionHouseBot.ListingStack.RandomStackIncrement.Key", 1);
     RandomStackIncrementMisc = GetRandomStackIncrementValue("AuctionHouseBot.ListingStack.RandomStackIncrement.Misc", 1);
     RandomStackIncrementGlyph = GetRandomStackIncrementValue("AuctionHouseBot.ListingStack.RandomStackIncrement.Glyph", 1);
+
+    // Max stack size
+    MaximumStackSizeConsumable = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ListingStack.MaxStackSize.Consumable", 0);
+    MaximumStackSizeContainer = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ListingStack.MaxStackSize.Container", 0);
+    MaximumStackSizeWeapon = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ListingStack.MaxStackSize.Weapon", 0);
+    MaximumStackSizeGem = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ListingStack.MaxStackSize.Gem", 0);
+    MaximumStackSizeArmor = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ListingStack.MaxStackSize.Armor", 0);
+    MaximumStackSizeReagent = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ListingStack.MaxStackSize.Reagent", 0);
+    MaximumStackSizeProjectile = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ListingStack.MaxStackSize.Projectile", 0);
+    MaximumStackSizeTradeGood = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ListingStack.MaxStackSize.TradeGood", 0);
+    MaximumStackSizeGeneric = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ListingStack.MaxStackSize.Generic", 0);
+    MaximumStackSizeRecipe = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ListingStack.MaxStackSize.Recipe", 0);
+    MaximumStackSizeQuiver = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ListingStack.MaxStackSize.Quiver", 0);
+    MaximumStackSizeQuest = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ListingStack.MaxStackSize.Quest", 0);
+    MaximumStackSizeKey = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ListingStack.MaxStackSize.Key", 0);
+    MaximumStackSizeMisc = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ListingStack.MaxStackSize.Misc", 0);
+    MaximumStackSizeGlyph = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ListingStack.MaxStackSize.Glyph", 0);
 
     // List proportions
     ItemListProportionNodesSeed.clear();
@@ -2810,11 +2898,14 @@ void AuctionHouseBot::PopulateVendorItemsPrices()
     // Load vendor items' prices into a vector for fast lookup
     QueryResult r = WorldDatabase.Query("SELECT MAX(entry) FROM item_template");
     if (!r)
+    {
+        vendorItemsPrices.clear();
         return;
-
+    }
     Field* f = r->Fetch();
-    uint32_t numItems = f[0].Get<uint32>();
-    vendorItemsPrices = std::vector<uint32>(numItems + 1, UINT32_MAX);
+    uint32_t maxItemID = f[0].Get<uint32>();
+    // Size by max entry + 1 so the highest entry itself is a valid index
+    vendorItemsPrices = std::vector<uint32>(maxItemID + 1, UINT32_MAX);
 
     QueryResult result = WorldDatabase.Query(
         "SELECT v.entry, MIN(v.BuyPrice) AS BuyPrice "
