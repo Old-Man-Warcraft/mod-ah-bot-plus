@@ -375,6 +375,9 @@ public:
     const char* GetQualityName(ItemQualities quality);
     const char* GetCategoryName(ItemClass category);
     uint32 GetStackSizeForItem(ItemTemplate const* itemProto) const;
+    bool IsCommodityListing(ItemTemplate const* itemProto) const;
+    bool IsMountOrPetListing(ItemTemplate const* itemProto) const;
+    bool IsItemAuctionHouseEligible(ItemTemplate const* itemProto) const;
     void CalculateItemValue(ItemTemplate const* itemProto, uint64& outBidPrice, uint64& outBuyoutPrice,
         MarketPricingContext pricingContext = MarketPricingContext::Seller);
     void PopulateItemDropChances();

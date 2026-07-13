@@ -217,6 +217,125 @@ AuctionHouseBot::~AuctionHouseBot()
 {
 }
 
+bool AuctionHouseBot::IsCommodityListing(ItemTemplate const* itemProto) const
+{
+    if (!itemProto)
+        return false;
+
+    switch (itemProto->Class)
+    {
+        case ITEM_CLASS_CONSUMABLE:
+        case ITEM_CLASS_GEM:
+        case ITEM_CLASS_REAGENT:
+        case ITEM_CLASS_TRADE_GOODS:
+        case ITEM_CLASS_PROJECTILE:
+            return itemProto->GetMaxStackSize() > 1;
+        default:
+            return false;
+    }
+}
+
+bool AuctionHouseBot::IsMountOrPetListing(ItemTemplate const* itemProto) const
+{
+    if (!itemProto)
+        return false;
+
+    if (itemProto->Class == ITEM_CLASS_MISC &&
+        (itemProto->SubClass == ITEM_SUBCLASS_JUNK_PET ||
+         itemProto->SubClass == ITEM_SUBCLASS_JUNK_MOUNT))
+    {
+        return true;
+    }
+
+    for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
+    {
+        uint32 spellId = itemProto->Spells[i].SpellId;
+        if (!spellId)
+            continue;
+
+        SpellInfo const* itemSpellInfo = sSpellMgr->GetSpellInfo(spellId);
+        if (!itemSpellInfo)
+            continue;
+
+        if (itemSpellInfo->HasAura(SPELL_AURA_MOUNTED) ||
+            itemSpellInfo->HasEffect(SPELL_EFFECT_SUMMON_PET))
+        {
+            return true;
+        }
+
+        for (auto const& effect : itemSpellInfo->Effects)
+        {
+            if (effect.Effect != SPELL_EFFECT_LEARN_SPELL || !effect.TriggerSpell)
+                continue;
+
+            SpellInfo const* learnedSpellInfo = sSpellMgr->GetSpellInfo(effect.TriggerSpell);
+            if (learnedSpellInfo &&
+                (learnedSpellInfo->HasAura(SPELL_AURA_MOUNTED) ||
+                 learnedSpellInfo->HasEffect(SPELL_EFFECT_SUMMON_PET)))
+            {
+                return true;
+            }
+        }
+
+        if ((spellId == 483 || spellId == 55884) && i + 1 < MAX_ITEM_PROTO_SPELLS)
+        {
+            uint32 learnedSpellId = itemProto->Spells[i + 1].SpellId;
+            SpellInfo const* learnedSpellInfo = sSpellMgr->GetSpellInfo(learnedSpellId);
+            if (learnedSpellInfo &&
+                (learnedSpellInfo->HasAura(SPELL_AURA_MOUNTED) ||
+                 learnedSpellInfo->HasEffect(SPELL_EFFECT_SUMMON_PET)))
+            {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+bool AuctionHouseBot::IsItemAuctionHouseEligible(ItemTemplate const* itemProto) const
+{
+    if (!itemProto)
+        return false;
+
+    if (itemProto->ItemId == 0)
+        return false;
+
+    if (itemProto->Bonding != NO_BIND &&
+        itemProto->Bonding != BIND_WHEN_EQUIPPED &&
+        itemProto->Bonding != BIND_WHEN_USE)
+    {
+        return false;
+    }
+
+    if (itemProto->Quality <= ITEM_QUALITY_POOR ||
+        itemProto->Quality >= ITEM_QUALITY_LEGENDARY)
+    {
+        return false;
+    }
+
+    if (itemProto->HasFlag(ITEM_FLAG_IS_BOUND_TO_ACCOUNT) ||
+        itemProto->HasFlag(ITEM_FLAG_NO_PICKUP) ||
+        itemProto->HasFlag(ITEM_FLAG_DEPRECATED) ||
+        itemProto->HasFlag(ITEM_FLAG_PETITION))
+    {
+        return false;
+    }
+
+    if (itemProto->Class == ITEM_CLASS_MONEY ||
+        itemProto->Class == ITEM_CLASS_QUEST ||
+        itemProto->Class == ITEM_CLASS_KEY ||
+        itemProto->Class == ITEM_CLASS_PERMANENT)
+    {
+        return false;
+    }
+
+    if (itemProto->StartQuest > 0)
+        return false;
+
+    return !IsMountOrPetListing(itemProto);
+}
+
 uint32 AuctionHouseBot::GetStackSizeForItem(ItemTemplate const* itemProto) const
 {
     // Determine the stack ratio based on class type
@@ -267,11 +386,16 @@ uint32 AuctionHouseBot::GetStackSizeForItem(ItemTemplate const* itemProto) const
 
     if (stackRatio > urand(0, 99))
     {
-        uint32 numOfPossibleStackIncrements = (uint32)std::ceil((float)itemProto->GetMaxStackSize() / (float)stackIncrement);
-        uint32 numOfStacks = urand(1, numOfPossibleStackIncrements);
+        uint32 maxStackSize = itemProto->GetMaxStackSize();
+        uint32 numOfPossibleStackIncrements = (uint32)std::ceil((float)maxStackSize / (float)stackIncrement);
+        uint32 minimumStackIncrements = 1;
+        if (IsCommodityListing(itemProto) && numOfPossibleStackIncrements > 1)
+            minimumStackIncrements = std::max<uint32>(1, (numOfPossibleStackIncrements + 1) / 2);
+
+        uint32 numOfStacks = urand(minimumStackIncrements, numOfPossibleStackIncrements);
         uint32 randomStackSize = numOfStacks * stackIncrement;
-        if (randomStackSize > itemProto->GetMaxStackSize())
-            return itemProto->GetMaxStackSize();
+        if (randomStackSize > maxStackSize)
+            return maxStackSize;
         else
             return randomStackSize;
     }
@@ -780,6 +904,13 @@ void AuctionHouseBot::PopulateItemCandidatesAndProportions()
         if (itr->second.ItemId == 0)
             continue;
 
+        if (!IsItemAuctionHouseEligible(&itr->second))
+        {
+            if (debug_Out_Filters)
+                LOG_ERROR("module", "AuctionHouseBot: Item {} disabled (not auction-house eligible)", itr->second.ItemId);
+            continue;
+        }
+
         // If there is an iLevel exception, honor it
         if (ListedItemLevelRestrictedEnabled == true)
         {
@@ -885,31 +1016,11 @@ void AuctionHouseBot::PopulateItemCandidatesAndProportions()
             continue;
         }
 
-        // Skip any BOP items
-        if (itr->second.Bonding == BIND_WHEN_PICKED_UP || itr->second.Bonding == BIND_QUEST_ITEM)
-        {
-            if (debug_Out_Filters)
-                LOG_ERROR("module", "AuctionHouseBot: Item {} disabled (BOP or BQI)", itr->second.ItemId);
-            continue;
-        }
-
-        // Restrict quality to anything under 7 (artifact and below) or above poor
-        if (itr->second.Quality == 0 || itr->second.Quality > 6)
-            continue;
-
         // Disable conjured items
         if (itr->second.IsConjuredConsumable())
         {
             if (debug_Out_Filters)
                 LOG_ERROR("module", "AuctionHouseBot: Item {} disabled (Conjured Consumable)", itr->second.ItemId);
-            continue;
-        }
-
-        // Disable money
-        if (itr->second.Class == ITEM_CLASS_MONEY)
-        {
-            if (debug_Out_Filters)
-                LOG_ERROR("module", "AuctionHouseBot: Item {} disabled (Money)", itr->second.ItemId);
             continue;
         }
 
@@ -1653,27 +1764,32 @@ void AuctionHouseBot::AddNewAuctionBuyerBotBid(std::vector<Player*> AHBPlayers, 
         return;
     }
 
-    // Pull currentAuctionItemListCount.
-    string queryString = "SELECT id FROM auctionhouse WHERE itemowner NOT IN ({}) AND buyguid NOT IN ({})";
-    if (BuyingBotWillBidAgainstPlayers == false)
-        queryString = "SELECT id FROM auctionhouse WHERE itemowner NOT IN ({}) AND buyguid NOT IN ({}) AND lastbid = 0";
-    QueryResult result = CharacterDatabase.Query(queryString, AHCharactersGUIDsForQuery, AHCharactersGUIDsForQuery);
-
-    if (!result)
-        return;
-
-    if (result->GetRowCount() == 0)
-        return;
-
-    // Fetches content of selected AH
     AuctionHouseObject* auctionHouse =  sAuctionMgr->GetAuctionsMap(config->GetAHFID());
-    vector<uint32> possibleBids;
+    if (!auctionHouse)
+        return;
 
-    do
+    vector<uint32> possibleBids;
+    possibleBids.reserve(auctionHouse->Getcount());
+
+    for (auto const& [auctionId, auction] : auctionHouse->GetAuctions())
     {
-        uint32 tmpdata = result->Fetch()->Get<uint32>();
-        possibleBids.push_back(tmpdata);
-    } while (result->NextRow());
+        if (!auction)
+            continue;
+
+        if (AHBotCharacterGUIDs.contains(auction->owner.GetCounter()))
+            continue;
+
+        if (!auction->bidder.IsEmpty() && AHBotCharacterGUIDs.contains(auction->bidder.GetCounter()))
+            continue;
+
+        if (!BuyingBotWillBidAgainstPlayers && auction->bid > 0)
+            continue;
+
+        possibleBids.push_back(auctionId);
+    }
+
+    if (possibleBids.empty())
+        return;
 
     int randBuyingBotBuyCandidatesPerBuyCycle = urand(BuyingBotBuyCandidatesPerBuyCycleMin, BuyingBotBuyCandidatesPerBuyCycleMax);
     for (int count = 1; count <= randBuyingBotBuyCandidatesPerBuyCycle; ++count)
@@ -2228,6 +2344,7 @@ void AuctionHouseBot::InitializeConfiguration()
     DisabledItemTextFilter = sConfigMgr->GetOption<bool>("AuctionHouseBot.DisabledItemTextFilter", true);
     DisabledRecipeProducedItemFilterEnabled = sConfigMgr->GetOption<bool>("AuctionHouseBot.DisabledRecipeProducedItemFilterEnabled", false);
     DisabledItems.clear();
+    ParseNumberListToSet(DisabledItems, sConfigMgr->GetOption<std::string>("AuctionHouseBot.DisabledItemIDs", ""), "AuctionHouseBot.DisabledItemIDs");
     ParseNumberListToSet(DisabledItems, sConfigMgr->GetOption<std::string>("AuctionHouseBot.DisabledInvalidItemIDs", ""), "AuctionHouseBot.DisabledInvalidItemIDs");
     ParseNumberListToSet(DisabledItems, sConfigMgr->GetOption<std::string>("AuctionHouseBot.DisabledCustomItemIDs", ""), "AuctionHouseBot.DisabledCustomItemIDs");
     AddValuesToSetByKeyMap(DisabledRecipeProducedItemClassSubClasses, sConfigMgr->GetOption<std::string>("AuctionHouseBot.DisabledRecipeProducedItemClassSubClasses", ""), 0, 20);
@@ -2653,26 +2770,35 @@ bool AuctionHouseBot::GetObservedMarketPrice(ItemTemplate const* itemProto,
     MarketPriceStats const& stats = marketPriceItr->second;
     uint64 marketFloor = stats.LowestBuyoutPerItem > 0 ?
         stats.LowestBuyoutPerItem : stats.AverageBuyoutPerItem;
-    if (marketFloor == 0)
+    uint64 marketAverage = stats.AverageBuyoutPerItem > 0 ?
+        stats.AverageBuyoutPerItem : marketFloor;
+    if (marketFloor == 0 || marketAverage == 0)
         return false;
 
-    uint64 marketCeiling = stats.HighestBuyoutPerItem > marketFloor ?
-        stats.HighestBuyoutPerItem : stats.AverageBuyoutPerItem;
+    uint64 marketCeiling = stats.HighestBuyoutPerItem > marketAverage ?
+        stats.HighestBuyoutPerItem : marketAverage;
     if (marketCeiling < marketFloor)
         marketCeiling = marketFloor;
 
-    uint64 marketSpread = stats.SpreadPerItem;
-    if (marketSpread == 0 && stats.AverageBuyoutPerItem > marketFloor)
-        marketSpread = stats.AverageBuyoutPerItem - marketFloor;
+    float spreadBias = GetDynamicPricingSpreadBias(
+        ItemClass(itemProto->Class), pricingContext);
+    observedMarketPrice = marketAverage;
 
-    observedMarketPrice = marketFloor;
-    if (marketSpread > 0)
+    if (marketAverage > marketFloor && spreadBias < 0.5f)
     {
-        observedMarketPrice += static_cast<uint64>(std::llround(
-            static_cast<double>(marketSpread) * GetDynamicPricingSpreadBias(
-                ItemClass(itemProto->Class), pricingContext)));
+        double lowerHalfProgress = spreadBias / 0.5f;
+        observedMarketPrice = marketFloor + static_cast<uint64>(std::llround(
+            static_cast<double>(marketAverage - marketFloor) * lowerHalfProgress));
+    }
+    else if (marketCeiling > marketAverage && spreadBias > 0.5f)
+    {
+        double upperHalfProgress = (spreadBias - 0.5f) / 0.5f;
+        observedMarketPrice = marketAverage + static_cast<uint64>(std::llround(
+            static_cast<double>(marketCeiling - marketAverage) * upperHalfProgress));
     }
 
+    if (observedMarketPrice < marketFloor)
+        observedMarketPrice = marketFloor;
     if (observedMarketPrice > marketCeiling)
         observedMarketPrice = marketCeiling;
 
