@@ -18,20 +18,19 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
  */
 
-#include "ObjectMgr.h"
-#include "AuctionHouseMgr.h"
 #include "AuctionHouseBot.h"
+#include "AuctionHouseMgr.h"
 #include "AuctionHouseSearcher.h"
 #include "Config.h"
-#include "Player.h"
-#include "WorldSession.h"
 #include "DatabaseEnv.h"
 #include "ItemTemplate.h"
+#include "ObjectMgr.h"
+#include "Player.h"
 #include "SharedDefines.h"
 #include "SpellMgr.h"
+#include "WorldSession.h"
 #include <algorithm>
 #include <cmath>
-
 #include <set>
 #include <unordered_map>
 
@@ -262,13 +261,12 @@ bool AuctionHouseBot::IsMountOrPetListing(ItemTemplate const* itemProto) const
         return true;
     }
 
-    for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
+    for (auto const& spell : itemProto->Spells)
     {
-        uint32 spellId = itemProto->Spells[i].SpellId;
-        if (!spellId)
+        if (!spell.SpellId)
             continue;
 
-        SpellInfo const* itemSpellInfo = sSpellMgr->GetSpellInfo(spellId);
+        SpellInfo const* itemSpellInfo = sSpellMgr->GetSpellInfo(spell.SpellId);
         if (!itemSpellInfo)
             continue;
 
@@ -284,18 +282,6 @@ bool AuctionHouseBot::IsMountOrPetListing(ItemTemplate const* itemProto) const
                 continue;
 
             SpellInfo const* learnedSpellInfo = sSpellMgr->GetSpellInfo(effect.TriggerSpell);
-            if (learnedSpellInfo &&
-                (learnedSpellInfo->HasAura(SPELL_AURA_MOUNTED) ||
-                 learnedSpellInfo->HasEffect(SPELL_EFFECT_SUMMON_PET)))
-            {
-                return true;
-            }
-        }
-
-        if ((spellId == 483 || spellId == 55884) && i + 1 < MAX_ITEM_PROTO_SPELLS)
-        {
-            uint32 learnedSpellId = itemProto->Spells[i + 1].SpellId;
-            SpellInfo const* learnedSpellInfo = sSpellMgr->GetSpellInfo(learnedSpellId);
             if (learnedSpellInfo &&
                 (learnedSpellInfo->HasAura(SPELL_AURA_MOUNTED) ||
                  learnedSpellInfo->HasEffect(SPELL_EFFECT_SUMMON_PET)))
@@ -1124,11 +1110,12 @@ void AuctionHouseBot::PopulateItemCandidatesAndProportions()
             continue;
         }
 
-        // Disable all items that have neither a sell or a buy price, with exception of item enhancements and trade goods
-        bool isEnchantingTradeGood = (itr->second.Class == ITEM_CLASS_TRADE_GOODS && itr->second.SubClass == ITEM_SUBCLASS_ENCHANTING);
-        bool isItemEnhancement = (itr->second.Class == ITEM_CLASS_CONSUMABLE && itr->second.SubClass == ITEM_SUBCLASS_ITEM_ENHANCEMENT);
-        bool hasNoPrice = (itr->second.SellPrice == 0 && itr->second.BuyPrice == 0);
-        if (hasNoPrice == true && isItemEnhancement == false && isEnchantingTradeGood == false)
+        // Enchanting supplies, including inscription vellums, can lack both vendor prices.
+        ItemTemplate const& item = itr->second;
+        bool const enchantingSupply = (item.Class == ITEM_CLASS_TRADE_GOODS &&
+            item.SubClass == ITEM_SUBCLASS_ENCHANTING) || item.IsArmorVellum() || item.IsWeaponVellum();
+        bool const enhancement = item.Class == ITEM_CLASS_CONSUMABLE && item.SubClass == ITEM_SUBCLASS_ITEM_ENHANCEMENT;
+        if (!item.SellPrice && !item.BuyPrice && !enhancement && !enchantingSupply)
         {
             if (debug_Out_Filters)
                 LOG_ERROR("module", "AuctionHouseBot: Item {} disabled misc item", itr->second.ItemId);
@@ -2934,9 +2921,9 @@ void AuctionHouseBot::RefreshMarketPriceCache()
         return;
     }
 
-    std::unordered_map<uint32, MarketPriceStats> previousMarketPrices =
-        CachedMarketPricesByItemID;
-    CachedMarketPricesByItemID.clear();
+    std::unordered_map<uint32, MarketPriceStats> previousMarketPrices;
+    previousMarketPrices.swap(CachedMarketPricesByItemID);
+    CachedMarketPricesByItemID.reserve(previousMarketPrices.size());
 
     std::unordered_map<uint32, MarketPriceAccumulator> marketPriceAccumulators;
 
@@ -2964,9 +2951,20 @@ void AuctionHouseBot::RefreshMarketPriceCache()
         }
     };
 
-    accumulateMarketData(sAuctionMgr->GetAuctionsMap(AllianceConfig.GetAHFID()));
-    accumulateMarketData(sAuctionMgr->GetAuctionsMap(HordeConfig.GetAHFID()));
-    accumulateMarketData(sAuctionMgr->GetAuctionsMap(NeutralConfig.GetAHFID()));
+    // Faction lookups can share a house. Count each auction once toward the minimum sample size.
+    AuctionHouseObject* neutral = sAuctionMgr->GetAuctionsMap(NeutralConfig.GetAHFID());
+    if (!sWorld->getBoolConfig(CONFIG_ALLOW_TWO_SIDE_INTERACTION_AUCTION))
+    {
+        AuctionHouseObject* alliance = sAuctionMgr->GetAuctionsMap(AllianceConfig.GetAHFID());
+        AuctionHouseObject* horde = sAuctionMgr->GetAuctionsMap(HordeConfig.GetAHFID());
+        if (alliance != neutral)
+            accumulateMarketData(alliance);
+
+        if (horde != neutral && horde != alliance)
+            accumulateMarketData(horde);
+    }
+
+    accumulateMarketData(neutral);
 
     for (auto const& [itemID, accumulator] : marketPriceAccumulators)
     {
@@ -2979,11 +2977,6 @@ void AuctionHouseBot::RefreshMarketPriceCache()
         stats.AverageBuyoutPerItem =
             accumulator.TotalBuyout / accumulator.TotalItemCount;
         stats.HighestBuyoutPerItem = accumulator.HighestBuyoutPerItem;
-        stats.SpreadPerItem =
-            stats.HighestBuyoutPerItem > stats.LowestBuyoutPerItem ?
-            stats.HighestBuyoutPerItem - stats.LowestBuyoutPerItem :
-            stats.AverageBuyoutPerItem > stats.LowestBuyoutPerItem ?
-            stats.AverageBuyoutPerItem - stats.LowestBuyoutPerItem : 0;
 
         auto previousPriceItr = previousMarketPrices.find(itemID);
         if (previousPriceItr != previousMarketPrices.end())
@@ -3017,9 +3010,6 @@ void AuctionHouseBot::RefreshMarketPriceCache()
                         previousWeight) +
                     (static_cast<double>(stats.HighestBuyoutPerItem) *
                         currentWeight))));
-            stats.SpreadPerItem =
-                stats.HighestBuyoutPerItem > stats.LowestBuyoutPerItem ?
-                stats.HighestBuyoutPerItem - stats.LowestBuyoutPerItem : 0;
         }
 
         CachedMarketPricesByItemID[itemID] = stats;
@@ -3111,13 +3101,13 @@ bool AuctionHouseBot::IsItemCategoryQualityInDBDropRatesConfig(ItemTemplate cons
     {
         case ITEM_CLASS_WEAPON:
             return (AdvancedListingRuleUseDropRatesWeaponEnabled &&
-                    AdvancedListingRuleUseDropRatesWeaponAffectedQualities.find(proto->Quality) != AdvancedListingRuleUseDropRatesWeaponAffectedQualities.end());
+                    AdvancedListingRuleUseDropRatesWeaponAffectedQualities.contains(proto->Quality));
         case ITEM_CLASS_ARMOR:
             return (AdvancedListingRuleUseDropRatesArmorEnabled &&
-                    AdvancedListingRuleUseDropRatesArmorAffectedQualities.find(proto->Quality) != AdvancedListingRuleUseDropRatesArmorAffectedQualities.end());
+                    AdvancedListingRuleUseDropRatesArmorAffectedQualities.contains(proto->Quality));
         case ITEM_CLASS_RECIPE:
             return (AdvancedListingRuleUseDropRatesRecipeEnabled &&
-                    AdvancedListingRuleUseDropRatesRecipeAffectedQualities.find(proto->Quality) != AdvancedListingRuleUseDropRatesRecipeAffectedQualities.end());
+                    AdvancedListingRuleUseDropRatesRecipeAffectedQualities.contains(proto->Quality));
         default:
             return false;
     }

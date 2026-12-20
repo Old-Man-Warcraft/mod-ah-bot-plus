@@ -519,6 +519,15 @@ AuctionHouseBot.ListProportion.CategoryProjectile.QualityLegendary = 0
 AuctionHouseBot.ListProportion.CategoryProjectile.QualityArtifact = 0
 AuctionHouseBot.ListProportion.CategoryProjectile.QualityHeirloom = 0
 
+AuctionHouseBot.ListProportion.CategoryTradeGood.QualityPoor = 0
+AuctionHouseBot.ListProportion.CategoryTradeGood.QualityNormal = 80
+AuctionHouseBot.ListProportion.CategoryTradeGood.QualityUncommon = 15
+AuctionHouseBot.ListProportion.CategoryTradeGood.QualityRare = 8
+AuctionHouseBot.ListProportion.CategoryTradeGood.QualityEpic = 2
+AuctionHouseBot.ListProportion.CategoryTradeGood.QualityLegendary = 0
+AuctionHouseBot.ListProportion.CategoryTradeGood.QualityArtifact = 0
+AuctionHouseBot.ListProportion.CategoryTradeGood.QualityHeirloom = 0
+
 
 ###############################################################################
 #    AuctionHouseBot.PriceMinimumCenterBase.UseItemSellPriceIfHigher

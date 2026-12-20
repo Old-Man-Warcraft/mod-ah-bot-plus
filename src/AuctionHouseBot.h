@@ -22,8 +22,9 @@
 #define AUCTION_HOUSE_BOT_H
 
 #include "Common.h"
+#include "ItemTemplate.h"
 #include "ObjectGuid.h"
-
+#include "SharedDefines.h"
 #include <map>
 #include <set>
 #include <string>
@@ -34,9 +35,6 @@
 struct AuctionEntry;
 class Player;
 class WorldSession;
-
-#include "ItemTemplate.h"
-#include "SharedDefines.h"
 
 struct ListProportionNode
 {
@@ -51,7 +49,6 @@ struct MarketPriceStats
     uint64 LowestBuyoutPerItem = 0;
     uint64 AverageBuyoutPerItem = 0;
     uint64 HighestBuyoutPerItem = 0;
-    uint64 SpreadPerItem = 0;
 };
 
 enum class MarketPricingContext : uint8
